@@ -12,6 +12,10 @@ public sealed class VoiceController : IDisposable
     private const int QueueLimit = 64;
     private const int MarkLimit = 10_000;
     private const long StateMaxBytes = 48 * 1024 * 1024;
+    private const string PreparedLabel = "接続済み・警報音声準備済み";
+    // How long the engine may sit idle before QRV synthesizes to keep it loaded. Windows began trimming an idle
+    // engine's memory about 5.5 minutes after its last synthesis; with the 1-minute check, this warms it before that.
+    private static readonly TimeSpan WarmAfter = TimeSpan.FromMinutes(4);
     private readonly object gate = new();
     private readonly CancellationTokenSource lifetime = new();
     private readonly SemaphoreSlim speechReady = new(0, 1);
@@ -370,9 +374,10 @@ public sealed class VoiceController : IDisposable
                         if (!ct.IsCancellationRequested)
                         {
                             warningPrepared = true;
-                            SetStatus(status with { Engine = "接続済み・警報音声準備済み" });
+                            SetStatus(status with { Engine = PreparedLabel });
                         }
                     }
+                    await KeepWarmAsync(speaker, ct).ConfigureAwait(false);
                     return;
                 }
                 catch (SpeechEngineException)
@@ -383,6 +388,42 @@ public sealed class VoiceController : IDisposable
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
+    /// <summary>
+    /// Keeps the engine's memory loaded while connected. Windows had paged out an engine idle for three hours, and the
+    /// next first report took 2.3 s to synthesize instead of 0.7 s. Each warm-up is one synthesis of about 0.7 s.
+    /// </summary>
+    private async Task KeepWarmAsync(AudioOutput speaker, CancellationToken ct)
+    {
+        var failing = false;
+        while (true)
+        {
+            await Task.Delay(TimeSpan.FromMinutes(1), ct).ConfigureAwait(false);
+            lock (gate)
+                if (current is not null || queue.Count > 0 || manualTest is not null)
+                    continue;
+            try
+            {
+                if (!await speaker.KeepWarmAsync(WarmAfter, ct).ConfigureAwait(false))
+                    continue;
+                // A synthesis that worked also clears an earlier speech error: the engine answers again.
+                failing = false;
+                lock (gate) if (!ct.IsCancellationRequested) SetStatus(status with { Engine = PreparedLabel });
+            }
+            catch (SpeechEngineException)
+            {
+                lock (gate)
+                {
+                    if (ct.IsCancellationRequested)
+                        continue;
+                    SetStatus(status with { Engine = "合成エラー（待機中の確認）" });
+                    if (!failing)
+                        Log("AivisSpeech の待機中の確認に失敗しました。応答が戻るまで1分ごとに確かめます。");
+                }
+                failing = true;
+            }
+        }
     }
 
     private void Receive(FeedApplyResult result, string cursorFile, CancellationToken ct)
