@@ -18,8 +18,37 @@ internal static class VoiceChecks
         await CheckQueryParametersAsync();
         await CheckVoiceSelectionAsync();
         await CheckSynthesisAheadAsync();
+        await CheckKeepWarmAsync();
         CheckStartup();
-        Console.WriteLine("PASS voice settings: saved settings from 0.2.0, tuning ranges, model fallback, AudioQuery parameters, synthesis ahead of playback, startup entry");
+        Console.WriteLine("PASS voice settings: saved settings from 0.2.0, tuning ranges, model fallback, AudioQuery parameters, synthesis ahead of playback, keeping the engine warm, startup entry");
+    }
+
+    private static async Task CheckKeepWarmAsync()
+    {
+        // An idle engine is paged out by Windows, so QRV synthesizes now and then; real speech counts as use.
+        var engine = new FakeEngine();
+        using var http = new HttpClient(engine);
+        await using var output = new AudioOutput(new AudioOptions { StyleId = 888753760 }, http);
+        Check(!await output.KeepWarmAsync(TimeSpan.FromMinutes(5), CancellationToken.None) && engine.Syntheses == 0,
+            "a new engine is not warmed before it has been idle");
+        Check(await output.KeepWarmAsync(TimeSpan.Zero, CancellationToken.None) && engine.Syntheses == 1,
+            "an idle engine is warmed with one synthesis");
+        await output.SynthesizeAheadAsync("第2報。", CancellationToken.None);
+        Check(!await output.KeepWarmAsync(TimeSpan.FromMinutes(5), CancellationToken.None) && engine.Syntheses == 2,
+            "speech resets the idle time");
+
+        // Warming never makes real speech wait: an engine in use is skipped at once.
+        var slow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var busyEngine = new FakeEngine { HoldSynthesis = slow };
+        using var busyHttp = new HttpClient(busyEngine);
+        await using var busyOutput = new AudioOutput(new AudioOptions { StyleId = 888753760 }, busyHttp);
+        var speech = busyOutput.SynthesizeAheadAsync("第1報。", CancellationToken.None);
+        Check(await busyEngine.SynthesisStarted.WaitAsync(TimeSpan.FromSeconds(5)), "speech reaches the engine");
+        var warm = busyOutput.KeepWarmAsync(TimeSpan.Zero, CancellationToken.None);
+        Check(await Task.WhenAny(warm, Task.Delay(TimeSpan.FromSeconds(5))) == warm && !await warm
+            && busyEngine.Syntheses == 1, "an engine in use is not warmed and not waited for");
+        slow.SetResult();
+        await speech.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     private static async Task CheckSynthesisAheadAsync()
@@ -215,6 +244,8 @@ internal static class VoiceChecks
         /// <summary>While set and not completed, synthesis requests wait, like a slow engine.</summary>
         public TaskCompletionSource? HoldSynthesis { get; set; }
         public SemaphoreSlim SynthesisStarted { get; } = new(0);
+        private int syntheses;
+        public int Syntheses => Volatile.Read(ref syntheses);
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -242,6 +273,7 @@ internal static class VoiceChecks
             if (path == "/synthesis")
             {
                 SynthesisBody = JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct)) as JsonObject;
+                Interlocked.Increment(ref syntheses);
                 SynthesisStarted.Release();
                 if (HoldSynthesis is { } hold)
                     await hold.Task.WaitAsync(ct);

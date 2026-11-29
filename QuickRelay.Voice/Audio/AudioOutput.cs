@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 
 namespace QuickRelay.Voice.Audio;
 
@@ -28,6 +29,8 @@ public sealed class AudioPlaybackException(string message, Exception? innerExcep
 public sealed class AudioOutput : IAsyncDisposable
 {
     private const string TestText = "クイックリレーボイスの読み上げテストです。";
+    // A typical first report, so warming touches the same parts of the engine as real speech.
+    private const string WarmText = "緊急地震速報、予報、第1報。石川県能登地方で地震、予想最大震度3、マグニチュード4.5、深さ10キロ。";
     private readonly AudioOptions options;
     private readonly string[] warmupTexts;
     private readonly AivisClient engine;
@@ -38,6 +41,7 @@ public sealed class AudioOutput : IAsyncDisposable
     private readonly WaveClip alert;
     private readonly WaveClip engineError;
     private AivisVoice? voice;
+    private long lastSynthesis = Stopwatch.GetTimestamp();
     private int disposed;
 
     public AudioOutput(AudioOptions options, HttpClient? httpClient = null)
@@ -156,6 +160,36 @@ public sealed class AudioOutput : IAsyncDisposable
     public Task TestAsync(CancellationToken ct) =>
         SpeakAsync(TestText, _ => ValueTask.FromResult(true), ct);
 
+    /// <summary>
+    /// Synthesizes a typical report and discards it when the engine has not synthesized for <paramref name="idle"/>.
+    /// Windows moves an idle engine's memory to the page file, which more than tripled the next synthesis time.
+    /// An engine in use is left alone, since real speech keeps it warm. Returns whether it synthesized.
+    /// </summary>
+    public async Task<bool> KeepWarmAsync(TimeSpan idle, CancellationToken ct)
+    {
+        using var operation = Link(ct);
+        var token = operation.Token;
+        if (Stopwatch.GetElapsedTime(Volatile.Read(ref lastSynthesis)) < idle
+            || !await engineLock.WaitAsync(0, token).ConfigureAwait(false))
+            return false;
+        try
+        {
+            voice ??= await engine.SelectVoiceAsync(token).ConfigureAwait(false);
+            await engine.SynthesizeAsync(WarmText, voice.StyleId, token).ConfigureAwait(false);
+            Volatile.Write(ref lastSynthesis, Stopwatch.GetTimestamp());
+            return true;
+        }
+        catch (SpeechEngineException)
+        {
+            voice = null;
+            throw;
+        }
+        finally
+        {
+            engineLock.Release();
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0)
@@ -184,6 +218,7 @@ public sealed class AudioOutput : IAsyncDisposable
                 return cached;
             voice ??= await engine.SelectVoiceAsync(ct).ConfigureAwait(false);
             var clip = await engine.SynthesizeAsync(text, voice.StyleId, ct).ConfigureAwait(false);
+            Volatile.Write(ref lastSynthesis, Stopwatch.GetTimestamp());
             ct.ThrowIfCancellationRequested();
             if (cache)
                 prepared.TryAdd(text, clip);
